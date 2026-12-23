@@ -666,45 +666,127 @@ function mostrarErroAuth(msg, ok) {
 /* ========================================================================
    EXPORTAÇÃO EM PDF
    ======================================================================== */
-async function exportarPDF(orcamentoId) {
+async function exportarPDF(orcamentoId, botao) {
   const o = state.orcamentos.find((x) => x.id === orcamentoId);
   if (!o) return;
-  const elemento = document.querySelector(".detail-sheet");
-  if (!elemento) return;
-
-  state.exportando = true;
-  renderPage();
-
-  try {
-    const canvas = await html2canvas(elemento, {
-      scale: 2,
-      backgroundColor: "#FBFCFA",
-      useCORS: true,
-      imageTimeout: 15000,
-      ignoreElements: (el) => el.classList.contains("no-print"),
-    });
-    const imgData = canvas.toDataURL("image/png");
-    const { jsPDF } = window.jspdf;
-    const pdf = new jsPDF({ unit: "pt", format: "a4" });
-    const largura = pdf.internal.pageSize.getWidth() - 80;
-    const altura = (canvas.height * largura) / canvas.width;
-    pdf.addImage(imgData, "PNG", 40, 40, largura, altura);
-    const nomeArquivo = `orcamento-${(o.cliente || "obra").trim().toLowerCase().replace(/\s+/g, "-")}.pdf`;
-    pdf.save(nomeArquivo);
-  } catch (e) {
-    console.error("Erro ao exportar PDF automaticamente, abrindo impressão como alternativa:", e);
-    state.exportando = false;
-    renderPage();
-    abrirImpressao();
-    return;
-  }
-
-  state.exportando = false;
-  renderPage();
+  const cliente = (o.cliente || "obra").trim().toLowerCase()
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "obra";
+  await gerarEEntregarPDF(document.querySelector(".detail-sheet"), `orcamento-${cliente}.pdf`, botao);
 }
 
-function abrirImpressao() {
-  window.print();
+async function exportarRelatorioPDF(botao) {
+  await gerarEEntregarPDF(document.querySelector("#relatorio-conteudo .detail-sheet"), "relatorio-orcamentos.pdf", botao);
+}
+
+async function gerarEEntregarPDF(elemento, nomeArquivo, botao) {
+  if (!elemento || state.exportando) return;
+  // Não chame renderPage() aqui: ela recria a tela e o elemento capturado deixa de existir.
+  state.exportando = true;
+  const conteudoBotao = botao ? botao.innerHTML : "";
+  if (botao) { botao.disabled = true; botao.textContent = "Gerando..."; }
+
+  try {
+    const pdf = await montarPDF(elemento);
+    entregarPDF(pdf, nomeArquivo);
+  } catch (e) {
+    console.error("Erro ao gerar PDF:", e);
+    alert("Não foi possível gerar o PDF: " + (e && e.message ? e.message : e));
+  } finally {
+    state.exportando = false;
+    if (botao) { botao.disabled = false; botao.innerHTML = conteudoBotao; }
+  }
+}
+
+async function montarPDF(elemento) {
+  const LARGURA_JANELA = 800; // acima de 720px: usa o layout de computador também no celular
+  // O Safari do iPhone não aceita imagens acima de ~16,7 milhões de pixels: em orçamentos longos, reduz a escala.
+  const escala = Math.min(2, Math.sqrt(16000000 / (LARGURA_JANELA * Math.max(1, elemento.scrollHeight))));
+  const canvas = await html2canvas(elemento, {
+    scale: escala,
+    windowWidth: LARGURA_JANELA,
+    backgroundColor: "#FFFFFF",
+    useCORS: true,
+    imageTimeout: 15000,
+    // Remove os rótulos que a tabela só mostra no layout de celular ("Descrição", "Qtd"...).
+    onclone: (doc) => doc.querySelectorAll(".items-table td html2canvaspseudoelement").forEach((n) => n.remove()),
+    ignoreElements: (el) => el.classList.contains("no-print"),
+  });
+  if (!canvas.width || !canvas.height) throw new Error("a página ficou vazia");
+
+  const { jsPDF } = window.jspdf;
+  const pdf = new jsPDF({ unit: "pt", format: "a4" });
+  const margem = 40;
+  const largura = pdf.internal.pageSize.getWidth() - margem * 2;
+  const alturaUtil = pdf.internal.pageSize.getHeight() - margem * 2;
+  const pxPorPagina = Math.floor((alturaUtil * canvas.width) / largura);
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+
+  let y = 0;
+  while (y < canvas.height) {
+    let fim = Math.min(y + pxPorPagina, canvas.height);
+    if (fim < canvas.height) fim = acharCorteLimpo(ctx, canvas.width, y, fim);
+
+    const fatia = document.createElement("canvas");
+    fatia.width = canvas.width;
+    fatia.height = fim - y;
+    fatia.getContext("2d").drawImage(canvas, 0, y, canvas.width, fim - y, 0, 0, canvas.width, fim - y);
+
+    if (y > 0) pdf.addPage();
+    pdf.addImage(fatia.toDataURL("image/jpeg", 0.92), "JPEG", margem, margem, largura, ((fim - y) * largura) / canvas.width);
+    y = fim;
+  }
+  return pdf;
+}
+
+// Sobe a partir do fim da página até achar uma linha sem texto, para não cortar letras ao meio.
+function acharCorteLimpo(ctx, largura, inicio, fim) {
+  const limite = Math.max(inicio + 1, fim - Math.floor((fim - inicio) * 0.2));
+  const x0 = Math.floor(largura * 0.03);
+  const w = Math.floor(largura * 0.94);
+  for (let y = fim - 1; y >= limite; y--) {
+    const d = ctx.getImageData(x0, y, w, 1).data;
+    let limpa = true;
+    for (let i = 4; i < d.length; i += 4) {
+      if (Math.abs(d[i] - d[0]) + Math.abs(d[i + 1] - d[1]) + Math.abs(d[i + 2] - d[2]) > 24) { limpa = false; break; }
+    }
+    if (limpa) return y;
+  }
+  return fim;
+}
+
+function entregarPDF(pdf, nomeArquivo) {
+  const arquivo = new File([pdf.output("blob")], nomeArquivo, { type: "application/pdf" });
+  const celular = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent)
+    || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const podeCompartilhar = !!(navigator.canShare && navigator.canShare({ files: [arquivo] }));
+
+  if (!celular || !podeCompartilhar) { pdf.save(nomeArquivo); return; }
+
+  // O iPhone só abre a folha de compartilhamento logo após um toque.
+  // Como gerar o PDF demora, pedimos um novo toque quando ele está pronto.
+  const fundo = document.createElement("div");
+  fundo.style.cssText = "position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.45);display:flex;align-items:flex-end;justify-content:center;padding:16px 16px calc(16px + env(safe-area-inset-bottom));";
+  fundo.innerHTML = `
+    <div role="dialog" aria-label="PDF pronto" style="background:#fff;color:#222;border-radius:12px;padding:20px;width:100%;max-width:420px;font-family:'IBM Plex Sans',sans-serif;">
+      <div style="font-weight:600;font-size:17px;margin-bottom:6px;">PDF pronto</div>
+      <div style="font-size:14px;margin-bottom:16px;">Toque abaixo e escolha Imprimir, Salvar em Arquivos ou WhatsApp.</div>
+      <button type="button" data-pdf="abrir" style="width:100%;padding:14px;border:0;border-radius:8px;background:#2B4870;color:#fff;font-size:16px;font-weight:600;">Imprimir ou compartilhar</button>
+      <button type="button" data-pdf="fechar" style="width:100%;padding:12px;margin-top:8px;border:0;background:transparent;color:#2B4870;font-size:15px;">Fechar</button>
+    </div>`;
+  fundo.querySelector('[data-pdf="fechar"]').onclick = () => fundo.remove();
+  fundo.querySelector('[data-pdf="abrir"]').onclick = async () => {
+    try {
+      await navigator.share({ files: [arquivo] });
+      fundo.remove();
+    } catch (e) {
+      if (e && e.name === "AbortError") return; // a pessoa só fechou a folha
+      console.error("Erro ao compartilhar:", e);
+      fundo.remove();
+      pdf.save(nomeArquivo);
+    }
+  };
+  document.body.appendChild(fundo);
 }
 
 /* ========================================================================
@@ -1204,7 +1286,7 @@ document.addEventListener("click", async (e) => {
     renderPage();
   }
   else if (action === "config-tab") { state.configTab = el.dataset.tab; renderPage(); }
-  else if (action === "imprimir-relatorio") { window.print(); }
+  else if (action === "imprimir-relatorio") await exportarRelatorioPDF(el);
   else if (action === "abrir-detalhe") { state.selectedId = id; state.view = "detalhe"; renderPage(); }
   else if (action === "excluir-orcamento") await excluirOrcamentoSupabase(id);
   else if (action === "abrir-edicao") {
@@ -1236,7 +1318,7 @@ document.addEventListener("click", async (e) => {
   }
   else if (action === "salvar-orcamento") await salvarOrcamentoSupabase(state.form);
   else if (action === "salvar-config") await salvarConfigSupabase(state.configDraft);
-  else if (action === "exportar-pdf") await exportarPDF(id);
+  else if (action === "exportar-pdf") await exportarPDF(id, el);
 });
 
 document.addEventListener("input", (e) => {
